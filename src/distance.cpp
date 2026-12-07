@@ -14,13 +14,236 @@
 #include <cosine_similarity.h>
 #include <iostream>
 
+#include "abstract_data_store.h"
 #include "distance.h"
+#include "l2_search_bounds.h"
 #include "utils.h"
 #include "logger.h"
 #include "ann_exception.h"
 
 namespace diskann
 {
+
+namespace
+{
+// Release builds use fast-math, so inspect the exponent before using a value in a bound.
+bool finite_float(float value)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x7f800000U) != 0x7f800000U;
+}
+
+int l2_code(float value, float center, double step, int limit)
+{
+    const double scaled = (static_cast<double>(value) - center) / step;
+    return static_cast<int>(std::floor(std::clamp(scaled, -limit - 1.0, static_cast<double>(limit)) + 0.5));
+}
+
+#if defined(__AVX2__) || defined(USE_AVX2)
+int l2_code_dot(const uint8_t *query, const int8_t *base, size_t stride)
+{
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256i sum = _mm256_setzero_si256();
+    for (size_t d = 0; d < stride; d += 32)
+    {
+        const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(query + d));
+        const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(base + d));
+        // The query is in [0, 127], so two unsigned-by-signed products fit in int16_t.
+        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(q, b), ones));
+    }
+    const __m128i halves = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+    const __m128i pairs = _mm_hadd_epi32(halves, halves);
+    return _mm_cvtsi128_si32(_mm_hadd_epi32(pairs, pairs));
+}
+#endif
+
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+__attribute__((target("avx512f,avx512vnni")))
+int l2_code_dot_vnni(const uint8_t *query, const int8_t *base, size_t stride)
+{
+    __m512i sum0 = _mm512_setzero_si512();
+    __m512i sum1 = _mm512_setzero_si512();
+    __m512i sum2 = _mm512_setzero_si512();
+    __m512i sum3 = _mm512_setzero_si512();
+    size_t d = 0;
+    for (; d + 256 <= stride; d += 256)
+    {
+        sum0 = _mm512_dpbusd_epi32(sum0, _mm512_loadu_si512(query + d), _mm512_loadu_si512(base + d));
+        sum1 = _mm512_dpbusd_epi32(sum1, _mm512_loadu_si512(query + d + 64), _mm512_loadu_si512(base + d + 64));
+        sum2 = _mm512_dpbusd_epi32(sum2, _mm512_loadu_si512(query + d + 128), _mm512_loadu_si512(base + d + 128));
+        sum3 = _mm512_dpbusd_epi32(sum3, _mm512_loadu_si512(query + d + 192), _mm512_loadu_si512(base + d + 192));
+    }
+    for (; d < stride; d += 64)
+        sum0 = _mm512_dpbusd_epi32(sum0, _mm512_loadu_si512(query + d), _mm512_loadu_si512(base + d));
+    return _mm512_reduce_add_epi32(_mm512_add_epi32(_mm512_add_epi32(sum0, sum1), _mm512_add_epi32(sum2, sum3)));
+}
+#endif
+} // namespace
+
+void L2SearchBounds::build(const AbstractDataStore<float> &store, size_t count, uint32_t threads)
+{
+    *this = L2SearchBounds{};
+#if defined(__AVX2__) || defined(USE_AVX2)
+    const size_t dim = store.get_dims();
+    if (dim == 0 || dim > 8192 || count == 0 || count > std::numeric_limits<size_t>::max() / (dim + 63))
+        return;
+
+    const size_t samples = std::min<size_t>(count, 2048);
+    std::vector<float> sample_vectors(samples * dim);
+    std::vector<double> sums(dim), squares(dim);
+    for (size_t i = 0; i < samples; ++i)
+    {
+        float *sample = sample_vectors.data() + i * dim;
+        store.get_vector(static_cast<uint32_t>(i * count / samples), sample);
+        for (size_t d = 0; d < dim; ++d)
+        {
+            if (!finite_float(sample[d]))
+                sample[d] = 0.0f;
+            const double v = sample[d];
+            sums[d] += v;
+            squares[d] += v * v;
+        }
+    }
+    _center.resize(dim);
+    double variance = 0;
+    for (size_t d = 0; d < dim; ++d)
+    {
+        const double mean = sums[d] / samples;
+        _center[d] = static_cast<float>(mean);
+        variance += std::max(0.0, squares[d] / samples - mean * mean);
+    }
+    const double deviation = std::sqrt(variance / dim);
+    // Balance clipping error against rounding error. A single scale keeps the
+    // search kernel an integer dot product even when the data have heavy tails.
+    for (size_t i = 0; i < samples; ++i)
+        for (size_t d = 0; d < dim; ++d)
+            sample_vectors[i * dim + d] = std::abs(sample_vectors[i * dim + d] - _center[d]);
+    double best_error = std::numeric_limits<double>::max();
+    for (double deviations : {3.5, 4.5, 5.5, 6.5, 8.0, 10.0, 13.0})
+    {
+        const double range = deviations * deviation;
+        const double step = range / 127.0;
+        double error = sample_vectors.size() * step * step / 12.0;
+        for (float sample : sample_vectors)
+        {
+            const double excess = std::max(0.0, sample - range);
+            error += excess * excess;
+        }
+        if (error < best_error)
+        {
+            best_error = error;
+            _step = static_cast<float>(step);
+        }
+    }
+    if (!finite_float(_step) || _step < 1e-18f || _step > 1e16f)
+        return;
+
+    _stride = (dim + 63) & ~size_t(63);
+    _radius_margin = 1.0f + (dim + 32) * std::numeric_limits<float>::epsilon();
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+    _vnni = __builtin_cpu_supports("avx512vnni");
+#endif
+    _codes.resize(count * _stride);
+    _rows.resize(count);
+#pragma omp parallel num_threads(std::max(1U, threads))
+    {
+        std::vector<float> point(dim);
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < static_cast<int64_t>(count); ++i)
+        {
+            store.get_vector(static_cast<uint32_t>(i), point.data());
+            auto *codes = _codes.data() + i * _stride;
+            auto &row = _rows[i];
+            double error = 0;
+            for (size_t d = 0; d < dim; ++d)
+            {
+                if (!finite_float(point[d]))
+                {
+                    error = std::numeric_limits<double>::infinity();
+                    break;
+                }
+                const int code = l2_code(point[d], _center[d], _step, 127);
+                codes[d] = static_cast<int8_t>(code);
+                row.adjusted_norm += code * (code + 256);
+                const double residual = (static_cast<double>(point[d]) - _center[d]) - code * static_cast<double>(_step);
+                error += residual * residual;
+            }
+            // Round the reconstruction error outwards, with headroom for the bound calculation.
+            row.error = static_cast<float>(std::sqrt(error) / _step * 1.00001 + 1e-12);
+        }
+    }
+#endif
+}
+
+bool L2SearchBounds::prepare(const float *vector, Query &query) const
+{
+    if (_stride == 0)
+        return false;
+    const int scale = _vnni ? 1 : 2;
+    const int offset = 128 / scale;
+    query.codes.resize(_stride, static_cast<uint8_t>(offset));
+    std::fill(query.codes.begin() + _center.size(), query.codes.end(), static_cast<uint8_t>(offset));
+    int squared_norm = 0;
+    double error = 0;
+    for (size_t d = 0; d < _center.size(); ++d)
+    {
+        const float value = vector[d];
+        if (!finite_float(value))
+            return false;
+        const int code = l2_code(value, _center[d], static_cast<double>(_step) * scale, offset - 1);
+        query.codes[d] = static_cast<uint8_t>(code + offset);
+        squared_norm += code * code;
+        const double residual = (static_cast<double>(value) - _center[d]) - code * scale * static_cast<double>(_step);
+        error += residual * residual;
+    }
+    query.squared_norm = squared_norm * scale * scale;
+    // With flush-to-zero, each FP32 accumulation can lose up to the smallest
+    // normal float. Add that allowance in distance units before screening.
+    const double underflow = std::sqrt(_center.size() * static_cast<double>(std::numeric_limits<float>::min()));
+    query.error = static_cast<float>((std::sqrt(error) * 1.00001 + underflow) / _step + 1e-12);
+    return finite_float(query.error);
+}
+
+void L2SearchBounds::remove_outside(const Query &query, float squared_radius, std::vector<uint32_t> &ids) const
+{
+#if defined(__AVX2__) || defined(USE_AVX2)
+    if (!finite_float(squared_radius) || squared_radius < 0)
+        return;
+
+    // Triangle inequality: a code can be farther away than its original vector by at most
+    // the sum of both reconstruction errors. Include headroom for float L2 and subnormals.
+    const float radius = std::sqrt(squared_radius) * (_radius_margin / _step) + query.error;
+    size_t kept = 0;
+    for (size_t i = 0; i < ids.size(); ++i)
+    {
+        constexpr size_t lookahead = 6;
+        if (i + lookahead < ids.size())
+        {
+            const auto next = ids[i + lookahead];
+            _mm_prefetch(reinterpret_cast<const char *>(&_rows[next]), _MM_HINT_T0);
+            const char *next_code = reinterpret_cast<const char *>(_codes.data() + next * _stride);
+            for (size_t d = 0; d < _stride; d += 128)
+                _mm_prefetch(next_code + d, _MM_HINT_T0);
+        }
+        const uint32_t id = ids[i];
+        const auto &row = _rows[id];
+        const auto *base = _codes.data() + id * _stride;
+        const auto *codes = query.codes.data();
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+        const int twice_dot = _vnni ? 2 * l2_code_dot_vnni(codes, base, _stride)
+                                    : 4 * l2_code_dot(codes, base, _stride);
+#else
+        const int twice_dot = 4 * l2_code_dot(codes, base, _stride);
+#endif
+        const int code_distance = query.squared_norm + row.adjusted_norm - twice_dot;
+        const float code_radius = radius + row.error;
+        ids[kept] = id;
+        kept += code_distance <= code_radius * code_radius;
+    }
+    ids.resize(kept);
+#endif
+}
 
 //
 // Base Class Implementatons

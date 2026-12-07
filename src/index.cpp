@@ -1173,6 +1173,7 @@ void Index<T, TagT, LabelT>::load(const char *filename, uint32_t num_threads, ui
     _pending_label_update_ops.store(0, std::memory_order_relaxed);
 
     reposition_frozen_point_to_end();
+    prepare_static_or(num_threads);
     diskann::cout << "Num frozen points:" << _num_frozen_pts << " _nd: " << _nd << " _start: " << _start
                   << " size(_location_to_tag): " << _location_to_tag.size()
                   << " size(_tag_to_location):" << _tag_to_location.size() << " Max points: " << _max_points
@@ -1595,6 +1596,132 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
         }
     }
     return std::make_pair(hops, cmps);
+}
+
+template <typename T, typename TagT, typename LabelT>
+void Index<T, TagT, LabelT>::prepare_static_or(uint32_t num_threads)
+{
+    _static_or_masks.clear();
+    _static_or_l2_bounds = L2SearchBounds{};
+    _static_or_label_count = 0;
+    if (_dynamic_index || _enable_tags || _pq_data_store != _data_store || _num_frozen_pts != 0 || _nd != _max_points ||
+        _nd == 0 || _nd > MAX_POINTS_FOR_USING_BITSET || _location_to_labels.size() != _nd)
+        return;
+
+    LabelT max_label = 0;
+    for (LabelT label : _labels)
+        max_label = std::max(max_label, label);
+    _static_or_exact_masks = max_label < 64;
+    // Formatted label IDs are usually dense. Avoid allocating a large query
+    // bitmap for an index that uses a sparse label ID space.
+    if (!_static_or_exact_masks && max_label < (1U << 20))
+        _static_or_label_count = size_t(max_label) + 1;
+    _static_or_masks.resize(_nd);
+    for (size_t i = 0; i < _nd; ++i)
+    {
+        uint64_t mask = 0;
+        for (LabelT label : _location_to_labels[i])
+            mask |= uint64_t{1} << (label % 64);
+        _static_or_masks[i] = mask;
+    }
+    if constexpr (std::is_same_v<T, float>)
+    {
+        if (_dist_metric == Metric::L2)
+            _static_or_l2_bounds.build(*_data_store, _nd, num_threads);
+    }
+}
+
+template <typename T, typename TagT, typename LabelT>
+uint32_t Index<T, TagT, LabelT>::traverse_static_or(InMemQueryScratch<T> *scratch, uint32_t L,
+                                                  const std::vector<uint32_t> &starts,
+                                                  const std::vector<LabelT> *filters)
+{
+    if (L == 0)
+        return 0;
+    auto &queue = scratch->best_l_nodes();
+    queue.reserve(L);
+    auto &visited = scratch->inserted_into_pool_bs();
+    if (visited.size() < _max_points)
+        visited.resize(_max_points);
+
+    auto &label_bits = scratch->or_labels();
+    const bool use_label_bits = filters != nullptr && _static_or_label_count > 0;
+    if (use_label_bits)
+        label_bits.assign((_static_or_label_count + 63) / 64, 0);
+
+    uint64_t mask = 0;
+    auto add_label = [&](LabelT label) {
+        if (use_label_bits && label < _static_or_label_count)
+            label_bits[label / 64] |= uint64_t{1} << (label % 64);
+        if (!_static_or_exact_masks || label < 64)
+            mask |= uint64_t{1} << (label % 64);
+    };
+    if (filters != nullptr)
+    {
+        for (LabelT label : *filters)
+            add_label(label);
+        if (_use_universal_label)
+            add_label(_universal_label);
+    }
+    auto admit = [&](uint32_t id) {
+        if (visited.test_set(id))
+            return false;
+        if (filters == nullptr)
+            return true;
+        if ((_static_or_masks[id] & mask) == 0)
+            return false;
+        if (_static_or_exact_masks)
+            return true;
+        if (!use_label_bits)
+            return detect_common_filters(id, true, *filters);
+        for (LabelT label : _location_to_labels[id])
+        {
+            if ((label_bits[label / 64] & (uint64_t{1} << (label % 64))) != 0)
+                return true;
+        }
+        return false;
+    };
+
+    const T *query = scratch->aligned_query();
+    auto &bound_query = scratch->l2_bound_query();
+    bool use_bounds = false;
+    if constexpr (std::is_same_v<T, float>)
+        use_bounds = _static_or_l2_bounds.prepare(query, bound_query);
+
+    uint32_t comparisons = 0;
+    for (auto id : starts)
+    {
+        if (id >= _max_points)
+            throw ANNException("Out of range OR search entry point", -1);
+        if (admit(id))
+            queue.insert(Neighbor(id, _data_store->get_distance(query, id)));
+    }
+    auto &ids = scratch->id_scratch();
+    auto &distances = scratch->dist_scratch();
+    while (queue.has_unexpanded_node())
+    {
+        ids.clear();
+        const auto node = queue.closest_unexpanded();
+        for (auto id : _graph_store->get_neighbours(node.id))
+        {
+            if (admit(id))
+                ids.push_back(id);
+        }
+        if (ids.empty())
+            continue;
+        if (use_bounds && queue.size() == L)
+            _static_or_l2_bounds.remove_outside(bound_query, queue[L - 1].distance, ids);
+        if (ids.empty())
+            continue;
+        for (auto id : ids)
+            _data_store->prefetch_vector(id);
+        distances.resize(ids.size());
+        _data_store->get_distance(query, ids, distances, scratch);
+        comparisons += static_cast<uint32_t>(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i)
+            queue.insert(Neighbor(ids[i], distances[i]));
+    }
+    return comparisons;
 }
 
 template <typename T, typename TagT, typename LabelT>
@@ -2736,6 +2863,7 @@ void Index<T, TagT, LabelT>::build(const T *data, const size_t num_points_to_loa
 
     {
         std::unique_lock<std::shared_timed_mutex> tl(_tag_lock);
+        _static_or_masks.clear();
         _nd = num_points_to_load;
 
         _data_store->populate_data(data, (location_t)num_points_to_load);
@@ -2750,6 +2878,7 @@ void Index<T, TagT, LabelT>::build(const char *filename, const size_t num_points
     // idealy this should call build_filtered_index based on params passed
 
     std::unique_lock<std::shared_timed_mutex> ul(_update_lock);
+    _static_or_masks.clear();
 
     // error checks
     if (num_points_to_load == 0)
@@ -2936,6 +3065,7 @@ void Index<T, TagT, LabelT>::build(const std::string &data_file, const size_t nu
             calculate_label_correlations();
             compute_top_k_label_correlations();
         }
+        prepare_static_or(_indexingThreads);
     }
     else
     {
@@ -3360,6 +3490,7 @@ void Index<T, TagT, LabelT>::build_filtered_index(const char *filename, const st
         calculate_label_correlations();
         compute_top_k_label_correlations();
     }
+    prepare_static_or(_indexingThreads);
 }
 
 template <typename T, typename TagT, typename LabelT>
@@ -3758,9 +3889,11 @@ Index<T, TagT, LabelT>::search_with_filter_label_group(const T *query,
 
     std::shared_lock<std::shared_timed_mutex> ul(_update_lock);
     _data_store->preprocess_query(query, scratch);
-    auto retval = iterate_to_fixed_point(scratch, L, init_ids, true, filter_labels, true);
+    const uint32_t comparisons = _static_or_masks.empty()
+                                     ? iterate_to_fixed_point(scratch, L, init_ids, true, filter_labels, true).second
+                                     : traverse_static_or(scratch, L, init_ids, &filter_labels);
 
-    auto best_L_nodes = scratch->best_l_nodes();
+    const auto &best_L_nodes = scratch->best_l_nodes();
     size_t pos = 0;
     for (size_t i = 0; i < best_L_nodes.size() && pos < K; ++i)
     {
@@ -3796,7 +3929,7 @@ Index<T, TagT, LabelT>::search_with_filter_label_group(const T *query,
         }
     }
 
-    return std::make_pair(static_cast<uint32_t>(pos), retval.second);
+    return std::make_pair(static_cast<uint32_t>(pos), comparisons);
 }
 
 template <typename T, typename TagT, typename LabelT>
@@ -3851,7 +3984,9 @@ std::tuple<double, uint32_t, std::vector<uint32_t>> Index<T, TagT, LabelT>::prob
     const std::vector<LabelT> empty_filter_labels;
     std::shared_lock<std::shared_timed_mutex> ul(_update_lock);
     _data_store->preprocess_query(query, scratch);
-    auto retval = iterate_to_fixed_point(scratch, L, init_ids, false, empty_filter_labels, true);
+    const uint32_t comparisons =
+        _static_or_masks.empty() ? iterate_to_fixed_point(scratch, L, init_ids, false, empty_filter_labels, true).second
+                                 : traverse_static_or(scratch, L, init_ids, nullptr);
 
     const auto &best_L_nodes = scratch->best_l_nodes();
     uint32_t candidate_count = 0;
@@ -3874,7 +4009,7 @@ std::tuple<double, uint32_t, std::vector<uint32_t>> Index<T, TagT, LabelT>::prob
     }
 
     const double R = candidate_count == 0 ? 0.0 : static_cast<double>(valid_count) / static_cast<double>(candidate_count);
-    return {R, retval.second, std::move(valid_seed_ids)};
+    return {R, comparisons, std::move(valid_seed_ids)};
 }
 
 template <typename T, typename TagT, typename LabelT>

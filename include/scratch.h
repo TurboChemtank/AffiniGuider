@@ -13,6 +13,7 @@
 
 #include "aligned_file_reader.h"
 #include "abstract_scratch.h"
+#include "l2_search_bounds.h"
 #include "neighbor.h"
 #include "defaults.h"
 #include "concurrent_queue.h"
@@ -81,6 +82,14 @@ template <typename T> class InMemQueryScratch : public AbstractScratch<T>
     {
         return _dist_scratch;
     }
+    L2SearchBounds::Query &l2_bound_query()
+    {
+        return _l2_bound_query;
+    }
+    std::vector<uint64_t> &or_labels()
+    {
+        return _or_labels;
+    }
     inline tsl::robin_set<uint32_t> &expanded_nodes_set()
     {
         return _expanded_nodes_set;
@@ -127,6 +136,8 @@ template <typename T> class InMemQueryScratch : public AbstractScratch<T>
     // _dist_scratch must be > R*GRAPH_SLACK_FACTOR for iterate_to_fp
     // _dist_scratch should be at least the size of id_scratch
     std::vector<float> _dist_scratch;
+    L2SearchBounds::Query _l2_bound_query;
+    std::vector<uint64_t> _or_labels;
 
     //  Buffers used in process delete, capacity increases as needed
     tsl::robin_set<uint32_t> _expanded_nodes_set;

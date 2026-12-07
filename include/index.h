@@ -323,6 +323,9 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
     std::pair<uint32_t, uint32_t> iterate_to_fixed_point(InMemQueryScratch<T> *scratch, const uint32_t Lindex,
                                                          const std::vector<uint32_t> &init_ids, bool use_filter,
                                                          const std::vector<LabelT> &filters, bool search_invocation);
+    uint32_t traverse_static_or(InMemQueryScratch<T> *scratch, uint32_t L,
+                               const std::vector<uint32_t> &starts, const std::vector<LabelT> *filters);
+    void prepare_static_or(uint32_t num_threads);
 
     void search_for_point_and_prune(int location, uint32_t Lindex, std::vector<uint32_t> &pruned_list,
                                     InMemQueryScratch<T> *scratch, bool use_filter = false,
@@ -500,6 +503,10 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
     // Location to label is only updated during insert_point(), all other reads are protected by
     // default as a location can only be released at end of consolidate deletes
     std::vector<std::vector<LabelT>> _location_to_labels;
+    std::vector<uint64_t> _static_or_masks;
+    bool _static_or_exact_masks = false;
+    size_t _static_or_label_count = 0;
+    L2SearchBounds _static_or_l2_bounds;
     tsl::robin_set<LabelT> _labels;
     std::string _labels_file;
     std::unordered_map<LabelT, uint32_t> _label_to_start_id;
